@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+import sys
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -73,6 +74,18 @@ _TOOL_LABELS: dict[str, dict[str, str]] = {
         "TodoRead": "タスク読込",
         "TodoWrite": "タスク更新",
     },
+    "ko": {
+        "Write": "파일 쓰기",
+        "Edit": "파일 편집",
+        "Read": "파일 읽기",
+        "Bash": "명령 실행",
+        "Grep": "코드 검색",
+        "Glob": "파일 찾기",
+        "LS": "디렉터리 목록",
+        "WebFetch": "웹 가져오기",
+        "TodoRead": "작업 목록 읽기",
+        "TodoWrite": "작업 목록 갱신",
+    },
 }
 
 _TEXTS: dict[str, dict[str, str]] = {
@@ -103,6 +116,8 @@ _TEXTS: dict[str, dict[str, str]] = {
         "dashboard_failed": "Failed: {details}",
         "dashboard_empty": "No dashboard yet. Click **Regenerate Dashboard** in the sidebar to generate one.",
         "dashboard_lang_label": "Language",
+        "dashboard_market_label": "Market",
+        "dashboard_running_kr": "Fetching Korean market data...",
         "tab_chat": "Chat",
     },
     "ja": {
@@ -134,7 +149,39 @@ _TEXTS: dict[str, dict[str, str]] = {
         "dashboard_failed": "失敗: {details}",
         "dashboard_empty": "ダッシュボードがまだありません。サイドバーの **ダッシュボード再生成** をクリックして生成してください。",
         "dashboard_lang_label": "言語",
+        "dashboard_market_label": "市場",
+        "dashboard_running_kr": "韓国市場データを取得中...",
         "tab_chat": "チャット",
+    },
+    "ko": {
+        "sidebar_title": "프로젝트 설정",
+        "sidebar_project": "프로젝트: `{project}`",
+        "sidebar_auth": "인증: `{auth}`",
+        "clear_chat": "대화 지우기",
+        "config_issue": "설정 오류가 감지되었습니다.",
+        "prompt_placeholder": "메시지를 입력하세요...",
+        "thinking": "생각 중...",
+        "note": "참고",
+        "running_tool": "{label} 실행 중...",
+        "rate_limit_exceeded": "전송 한도(분당 {limit}건)를 초과했습니다. 약 {seconds}초 후 다시 시도하세요.",
+        "chat_error": (
+            "오류: 채팅 요청에 실패했습니다. 인증과 네트워크 설정을 확인하세요. 상세: {details}"
+        ),
+        "no_response": "(응답 없음)",
+        "attachments_selected": "첨부 파일:",
+        "attachments_error": "첨부 설정 오류: {details}",
+        "attachment_only_prompt": "첨부 파일을 분석해서 핵심을 요약해 주세요.",
+        "knowledge_error": "Knowledge 설정 오류: {details}",
+        "dashboard_title": "대시보드",
+        "dashboard_regenerate": "대시보드 재생성",
+        "dashboard_running": "5개 스킬 실행 중...",
+        "dashboard_running_kr": "한국 시장 데이터 수집 중...",
+        "dashboard_success": "대시보드를 갱신했습니다. 페이지를 새로고침하면 최신 데이터가 보입니다.",
+        "dashboard_failed": "실패: {details}",
+        "dashboard_empty": "아직 대시보드가 없습니다. 사이드바의 **대시보드 재생성**을 눌러 생성하세요.",
+        "dashboard_lang_label": "언어",
+        "dashboard_market_label": "시장",
+        "tab_chat": "채팅",
     },
 }
 
@@ -415,12 +462,15 @@ def _consume_rate_limit(
     return recent, False, 0
 
 
-def _find_latest_dashboard() -> str | None:
-    """Return the content of the latest dashboard markdown, or None."""
+def _find_latest_dashboard(prefix: str = "daily_dashboard_") -> str | None:
+    """Return the content of the latest dashboard markdown for a prefix, or None.
+
+    ``daily_dashboard_`` = US market, ``kr_daily_dashboard_`` = Korean market.
+    """
     knowledge_dir = PROJECT_ROOT / "knowledge"
     if not knowledge_dir.exists():
         return None
-    files = sorted(knowledge_dir.glob("daily_dashboard_*.md"), reverse=True)
+    files = sorted(knowledge_dir.glob(f"{prefix}*.md"), reverse=True)
     if not files:
         return None
     try:
@@ -464,25 +514,39 @@ def render_app() -> None:
 
         st.divider()
         st.subheader(_msg("dashboard_title"))
+        dashboard_market = st.radio(
+            _msg("dashboard_market_label"),
+            options=["us", "kr"],
+            format_func=lambda x: {"us": "🇺🇸 US", "kr": "🇰🇷 KR"}[x],
+            index=1 if UI_LOCALE == "ko" else 0,
+            horizontal=True,
+        )
+        lang_options = ["ko", "en"] if dashboard_market == "kr" else ["en", "ja", "ko"]
         dashboard_lang = st.radio(
             _msg("dashboard_lang_label"),
-            options=["en", "ja"],
-            format_func=lambda x: "English" if x == "en" else "日本語",
-            index=0,
+            options=lang_options,
+            format_func=lambda x: {"en": "English", "ja": "日本語", "ko": "한국어"}[x],
+            index=lang_options.index(UI_LOCALE) if UI_LOCALE in lang_options else 0,
             horizontal=True,
         )
         if st.button(_msg("dashboard_regenerate"), use_container_width=True):
-            with st.spinner(_msg("dashboard_running")):
+            if dashboard_market == "kr":
+                cmd = [sys.executable, "generate_kr_dashboard.py", "--lang", dashboard_lang, "--json"]
+                spinner_msg = _msg("dashboard_running_kr")
+            else:
+                cmd = [
+                    sys.executable,
+                    "generate_dashboard.py",
+                    "--project-root",
+                    _resolve_project_root(),
+                    "--lang",
+                    dashboard_lang,
+                ]
+                spinner_msg = _msg("dashboard_running")
+            with st.spinner(spinner_msg):
                 try:
                     result = subprocess.run(
-                        [
-                            "python3",
-                            "generate_dashboard.py",
-                            "--project-root",
-                            _resolve_project_root(),
-                            "--lang",
-                            dashboard_lang,
-                        ],
+                        cmd,
                         capture_output=True,
                         text=True,
                         timeout=300,
@@ -515,11 +579,14 @@ def render_app() -> None:
     )
 
     with tab_dashboard:
-        dashboard_content = _find_latest_dashboard()
-        if dashboard_content:
-            st.markdown(dashboard_content)
-        else:
-            st.info(_msg("dashboard_empty"))
+        tab_kr, tab_us = st.tabs(["🇰🇷 KR", "🇺🇸 US"])
+        for tab, prefix in ((tab_kr, "kr_daily_dashboard_"), (tab_us, "daily_dashboard_")):
+            with tab:
+                dashboard_content = _find_latest_dashboard(prefix)
+                if dashboard_content:
+                    st.markdown(dashboard_content)
+                else:
+                    st.info(_msg("dashboard_empty"))
 
     with tab_chat:
         for message in st.session_state.messages:

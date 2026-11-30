@@ -103,6 +103,39 @@ _I18N: dict[str, dict[str, str]] = {
         ),
         "generated_at": "生成日時",
     },
+    "ko": {
+        "title": "데일리 마켓 대시보드",
+        "signal_dashboard": "시그널 요약",
+        "col_skill": "스킬",
+        "col_score": "점수",
+        "col_zone": "구간 / 상태",
+        "ftd_status": "FTD 상태",
+        "market_state": "시장 상태",
+        "signal": "시그널",
+        "quality_score": "품질 점수",
+        "guidance": "가이던스",
+        "exposure_range": "권장 노출 범위",
+        "breadth_uptrend": "시장 폭 & 상승 추세",
+        "uptrend_composite": "상승 추세 종합",
+        "breadth_composite": "시장 폭 종합",
+        "theme_highlights": "주목 테마 (상위 3)",
+        "vcp_candidates": "VCP 후보 종목",
+        "col_ticker": "티커",
+        "col_rating": "등급",
+        "col_pivot_dist": "피벗 거리",
+        "candidates": "후보",
+        "bullish": "강세",
+        "bearish": "약세",
+        "no_data": "데이터 수집 실패",
+        "no_breadth": "시장 폭/상승 추세 데이터가 없습니다.",
+        "no_themes": "강세 테마가 감지되지 않았습니다.",
+        "no_vcp": "VCP 후보 종목이 없습니다.",
+        "note_top_detector": (
+            "Market Top Detector와 Economic Calendar는 대화형 실행이 필요합니다. "
+            "채팅에서 `/market-top-detector` 또는 `/economic-calendar-fetcher`를 실행하세요."
+        ),
+        "generated_at": "생성 시각",
+    },
 }
 
 
@@ -430,7 +463,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--lang",
-        choices=["en", "ja"],
+        choices=["en", "ja", "ko"],
         default="en",
         help="Dashboard language (default: en)",
     )

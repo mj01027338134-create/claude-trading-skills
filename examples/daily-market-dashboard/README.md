@@ -54,6 +54,32 @@ python3 generate_dashboard.py --project-root ../.. --lang ja
 streamlit run app.py
 ```
 
+### Korean Market (KOSPI/KOSDAQ) Dashboard
+
+`generate_kr_dashboard.py` builds a separate Korean-market dashboard. With `KRX_API_KEY` in `.env`
+(KRX Open API, services: KOSPI/KOSDAQ index series daily + 유가증권/코스닥 daily trading) it uses
+official KRX data for every listed common stock, cached per day under `cache/krx/` (first run
+backfills ~1 year; KRX publishes each day on the next business day). Without a key it uses Yahoo
+Finance (`--source yahoo|krx|auto`). It reports: KOSPI/KOSDAQ trend scores, FX & global gauges, breadth (all listed common stocks with KRX,
+or the ~120-stock sample in `kr_market/universe.py` with Yahoo), market-cap tiers (KRX), sector
+strength for the curated sample, VCP-style candidates (KRX: 20-day avg traded value >= 5bn KRW),
+and a mechanical exposure reference.
+
+- **FTD**: runs `skills/ftd-detector`'s state machine unchanged on KOSPI (primary) and KOSDAQ (secondary);
+  only the NYSE early-close volume lookup is replaced by the previous KRX session.
+- **Investor flows** (foreign / institution / individual net buying): export the KRX data system's
+  investor-trend daily CSV and save it as `flows/kospi.csv` / `flows/kosdaq.csv` (or pass
+  `--flows-kospi` / `--flows-kosdaq`, `--flows-unit`). Without it the section shows a hint.
+
+```bash
+python generate_kr_dashboard.py              # Korean (default) -> knowledge/kr_daily_dashboard_YYYY-MM-DD.md
+python generate_kr_dashboard.py --lang en --json
+python generate_dashboard.py --project-root ../.. --lang ko   # US dashboard in Korean
+```
+
+In the app, pick **Market: KR** in the sidebar before **Regenerate**; the Dashboard tab shows KR and US side by side.
+Set `APP_LOCALE=ko` for a Korean UI.
+
 ## Features
 
 - **Language Selection** — Switch between English and Japanese via the sidebar radio button before regenerating the dashboard
