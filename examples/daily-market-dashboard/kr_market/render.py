@@ -104,9 +104,12 @@ _L: dict[str, dict[str, str]] = {
         "smart_money_buying": "🟢 외국인·기관 5일 동반 순매수",
         "smart_money_selling": "🔴 외국인·기관 5일 동반 순매도",
         "mixed": "🟡 외국인·기관 엇갈림",
+        "flows_src_pykrx": "출처: KRX 정보데이터시스템 (pykrx)",
+        "flows_src_csv": "출처: CSV",
         "no_flows": (
-            "수급 데이터 없음. KRX 정보데이터시스템 → 투자자별 거래실적(일별추이) CSV를 "
-            "`flows/kospi.csv`, `flows/kosdaq.csv`로 저장하면 자동 반영됩니다."
+            "수급 데이터 없음. `pip install pykrx` 후 `.env`에 KRX 정보데이터시스템 계정"
+            "(`KRX_ID`, `KRX_PW`)을 넣으면 자동 수집됩니다. 또는 투자자별 거래실적(일별추이) CSV를 "
+            "`flows/kospi.csv`, `flows/kosdaq.csv`로 저장하세요."
         ),
     },
     "en": {
@@ -207,9 +210,12 @@ _L: dict[str, dict[str, str]] = {
         "smart_money_buying": "🟢 Foreign + institutions net buying (5D)",
         "smart_money_selling": "🔴 Foreign + institutions net selling (5D)",
         "mixed": "🟡 Foreign / institutions mixed",
+        "flows_src_pykrx": "source: KRX data system (pykrx)",
+        "flows_src_csv": "source: CSV",
         "no_flows": (
-            "No flow data. Save the KRX investor-trend daily CSV as `flows/kospi.csv` / "
-            "`flows/kosdaq.csv` to include it."
+            "No flow data. Run `pip install pykrx` and set a KRX data-system login "
+            "(`KRX_ID`, `KRX_PW`) in `.env` to collect it automatically, or save the KRX "
+            "investor-trend daily CSV as `flows/kospi.csv` / `flows/kosdaq.csv`."
         ),
     },
 }
@@ -384,7 +390,8 @@ def render_markdown(p: dict[str, Any], lang: str = "ko") -> str:
     if flows:
         for market, f in flows.items():
             out += [
-                f"**{market}** — {L(f['bias'])} · {L('flows_as_of')} {f['as_of']}",
+                f"**{market}** — {L(f['bias'])} · {L('flows_as_of')} {f['as_of']}"
+                + (f" · {L('flows_src_' + f['source'])}" if f.get("source") in ("pykrx", "csv") else ""),
                 "",
                 f"| {L('col_investor')} | {L('col_today')} | {L('col_5d')} | {L('col_20d')} | {L('col_streak')} |",
                 "|---|--:|--:|--:|---|",

@@ -67,9 +67,14 @@ and a mechanical exposure reference.
 
 - **FTD**: runs `skills/ftd-detector`'s state machine unchanged on KOSPI (primary) and KOSDAQ (secondary);
   only the NYSE early-close volume lookup is replaced by the previous KRX session.
-- **Investor flows** (foreign / institution / individual net buying): export the KRX data system's
-  investor-trend daily CSV and save it as `flows/kospi.csv` / `flows/kosdaq.csv` (or pass
-  `--flows-kospi` / `--flows-kosdaq`, `--flows-unit`). Without it the section shows a hint.
+- **Investor flows** (foreign / institution / individual net buying, market-wide):
+  - *Automatic*: `pip install pykrx` and set a KRX data-system login (`KRX_ID`, `KRX_PW`) in `.env`.
+    pykrx reads the KRX data system, which requires a login for investor statistics; the KRX Open API
+    key has no flow service. One request per market per run.
+  - *CSV*: export the KRX data system's investor-trend daily CSV and save it as `flows/kospi.csv` /
+    `flows/kosdaq.csv` (or pass `--flows-kospi` / `--flows-kosdaq`, `--flows-unit`).
+  - `--flows-source auto` (default) uses pykrx when the login is set and CSV for any market it misses;
+    `pykrx` or `csv` forces one. Without either the section shows a hint.
 
 ```bash
 python generate_kr_dashboard.py              # Korean (default) -> knowledge/kr_daily_dashboard_YYYY-MM-DD.md

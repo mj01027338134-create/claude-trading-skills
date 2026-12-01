@@ -14,3 +14,6 @@ finvizfinance>=0.14.0
 beautifulsoup4>=4.12.0
 lxml>=4.9.0
 pyyaml>=6.0
+
+# Korean dashboard: optional market-wide investor flows (needs KRX_ID/KRX_PW)
+pykrx>=1.2.10

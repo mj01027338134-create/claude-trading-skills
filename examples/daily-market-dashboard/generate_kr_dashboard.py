@@ -37,7 +37,7 @@ except ImportError as exc:  # pragma: no cover
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from kr_market import krx  # noqa: E402
+from kr_market import krx, pykrx_flows  # noqa: E402
 from kr_market.analysis import (  # noqa: E402
     breadth_metrics,
     exposure_guidance,
@@ -237,18 +237,66 @@ def build_payload(
     }
 
 
-def load_flows(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
+PYKRX_LOGIN_MARKER = ROOT / "cache" / "pykrx_login_failed"
+
+
+def load_flows_pykrx(
+    fetch: pykrx_flows.Fetch | None = None,
+    marker: Path = PYKRX_LOGIN_MARKER,
+    env_file: Path = ROOT / ".env",
+) -> dict[str, dict[str, Any]]:
+    """Market-wide KOSPI/KOSDAQ investor flows via pykrx (KRX login)."""
     flows: dict[str, dict[str, Any]] = {}
+    if pykrx_flows.login_blocked(marker, env_file):
+        logger.warning("pykrx skipped: last KRX login failed; edit KRX_ID/KRX_PW in .env to retry")
+        return flows
+    for market in pykrx_flows.MARKETS:
+        try:
+            summary = flow_summary(pykrx_flows.market_flows(market, fetch=fetch))
+        except pykrx_flows.PykrxLoginError as exc:
+            pykrx_flows.record_login_failure(marker)
+            logger.warning("pykrx: %s", exc)
+            break
+        except (pykrx_flows.PykrxError, ValueError, OSError) as exc:
+            logger.warning("pykrx %s flows unavailable: %s", market, exc)
+            continue
+        except Exception as exc:  # pykrx scraping errors are not typed
+            logger.warning("pykrx %s flows failed: %s", market, type(exc).__name__)
+            continue
+        if summary:
+            summary["source"] = "pykrx"
+            flows[market] = summary
+            logger.info("%s flows loaded via pykrx (as of %s)", market, summary["as_of"])
+    return flows
+
+
+def load_flows(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
+    """Investor flows: pykrx when credentials are set (auto), CSV for missing markets."""
+    flows: dict[str, dict[str, Any]] = {}
+    use_pykrx = args.flows_source == "pykrx" or (
+        args.flows_source == "auto" and pykrx_flows.has_credentials()
+    )
+    if use_pykrx:
+        # Check the failed-login marker before importing pykrx: the import itself logs in.
+        if pykrx_flows.login_blocked(PYKRX_LOGIN_MARKER, ROOT / ".env"):
+            logger.warning("pykrx skipped: last KRX login failed; edit KRX_ID/KRX_PW in .env to retry")
+        elif pykrx_flows.available():
+            flows.update(load_flows_pykrx())
+        else:
+            logger.warning("pykrx flows need `pip install pykrx` and KRX_ID/KRX_PW in .env")
+    if args.flows_source == "pykrx":
+        return flows
     for market, path in (("KOSPI", args.flows_kospi), ("KOSDAQ", args.flows_kosdaq)):
-        if path.is_file():
+        if market not in flows and path.is_file():
             try:
                 summary = flow_summary(load_flows_csv(path, unit=args.flows_unit))
             except (ValueError, OSError) as exc:
                 logger.warning("Cannot read %s flows (%s): %s", market, path.name, exc)
                 continue
             if summary:
+                summary["source"] = "csv"
                 flows[market] = summary
-                logger.info("%s flows loaded (as of %s)", market, summary["as_of"])
+                logger.info("%s flows loaded from CSV (as of %s)", market, summary["as_of"])
     return flows
 
 
@@ -278,6 +326,9 @@ def main() -> int:
     parser.add_argument("--source", choices=["auto", "krx", "yahoo"], default="auto")
     parser.add_argument("--json", action="store_true", help="Also write raw metrics JSON")
     parser.add_argument("--output-dir", type=Path, default=DASHBOARD_DIR)
+    parser.add_argument("--flows-source", choices=["auto", "pykrx", "csv"], default="auto",
+                        help="Investor flows: pykrx (needs KRX_ID/KRX_PW), csv, or auto "
+                             "(pykrx when credentials are set, CSV for any market it misses)")
     parser.add_argument("--flows-kospi", type=Path, default=FLOWS_DIR / "kospi.csv",
                         help="KRX investor-trend daily CSV for KOSPI (default: flows/kospi.csv)")
     parser.add_argument("--flows-kosdaq", type=Path, default=FLOWS_DIR / "kosdaq.csv",

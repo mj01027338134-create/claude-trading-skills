@@ -497,3 +497,120 @@ class TestVcpPinned(unittest.TestCase):
         payload["source"] = "krx"
         md = render_markdown(payload, lang="ko")
         assert "우선주·스팩·관리종목 제외" in md and "대형·중형주 샘플이며" not in md
+
+
+# ---------------------------------------------------------------------------
+# pykrx investor flows (offline, fake fetch)
+# ---------------------------------------------------------------------------
+
+import argparse  # noqa: E402
+import os  # noqa: E402
+from unittest import mock  # noqa: E402
+
+from kr_market import pykrx_flows  # noqa: E402
+
+
+def _pykrx_frame(n: int = 25, foreign: int = 300_000_000_000) -> pd.DataFrame:
+    """Shape of pykrx get_market_trading_value_by_date(..., 'KOSPI'): 원, index 날짜."""
+    idx = pd.Index(_dates(n), name="날짜")
+    return pd.DataFrame(
+        {
+            "기관합계": [-100_000_000_000] * n,
+            "기타법인": [0] * n,
+            "개인": [-200_000_000_000] * n,
+            "외국인합계": [foreign] * n,
+            "전체": [0] * n,
+        },
+        index=idx,
+    )
+
+
+class TestPykrxFlows(unittest.TestCase):
+    def test_market_flows_normalizes_won(self):
+        calls = []
+
+        def fetch(start, end, market):
+            calls.append((start, end, market))
+            return _pykrx_frame()
+
+        df = pykrx_flows.market_flows("KOSPI", end=date(2026, 11, 30), fetch=fetch)
+        assert calls == [("20261016", "20261130", "KOSPI")]
+        assert df["foreign"].iloc[-1] == 3000.0
+        assert df["institution"].iloc[-1] == -1000.0
+        assert df["individual"].iloc[-1] == -2000.0
+
+    def test_empty_response_raises(self):
+        with self.assertRaises(pykrx_flows.PykrxError):
+            pykrx_flows.market_flows("KOSPI", fetch=lambda *a: pd.DataFrame())
+
+    def test_has_credentials(self):
+        with mock.patch.dict(os.environ, {"KRX_ID": "", "KRX_PW": ""}):
+            assert not pykrx_flows.has_credentials()
+        with mock.patch.dict(os.environ, {"KRX_ID": "u", "KRX_PW": "p"}):
+            assert pykrx_flows.has_credentials()
+
+    def test_generator_loads_both_markets(self):
+        import generate_kr_dashboard as gen
+
+        def fetch(start, end, market):
+            return _pykrx_frame(foreign=300_000_000_000 if market == "KOSPI" else -50_000_000_000)
+
+        with tempfile.TemporaryDirectory() as d:
+            flows = gen.load_flows_pykrx(fetch=fetch, marker=Path(d) / "m", env_file=Path(d) / ".env")
+        assert set(flows) == {"KOSPI", "KOSDAQ"}
+        assert flows["KOSPI"]["source"] == "pykrx"
+        assert flows["KOSDAQ"]["foreign"]["today"] == -500.0
+
+    def test_generator_skips_failed_market(self):
+        import generate_kr_dashboard as gen
+
+        def fetch(start, end, market):
+            return _pykrx_frame() if market == "KOSPI" else pd.DataFrame()
+
+        with tempfile.TemporaryDirectory() as d:
+            flows = gen.load_flows_pykrx(fetch=fetch, marker=Path(d) / "m", env_file=Path(d) / ".env")
+        assert set(flows) == {"KOSPI"}
+
+    def test_csv_fills_markets_without_credentials(self):
+        import generate_kr_dashboard as gen
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "kospi.csv"
+            _krx_raw().to_csv(path, index=False, encoding="utf-8-sig")
+            args = argparse.Namespace(flows_source="auto", flows_kospi=path,
+                                      flows_kosdaq=Path(d) / "none.csv", flows_unit="auto")
+            with mock.patch.dict(os.environ, {"KRX_ID": "", "KRX_PW": ""}):
+                flows = gen.load_flows(args)
+        assert set(flows) == {"KOSPI"}
+        assert flows["KOSPI"]["source"] == "csv"
+
+    def test_render_shows_source(self):
+        payload = TestRender()._payload()
+        payload["flows"] = {"KOSPI": {**flow_summary(normalize_flows(_krx_raw())), "source": "pykrx"}}
+        assert "출처: KRX 정보데이터시스템 (pykrx)" in render_markdown(payload, lang="ko")
+        assert "source: KRX data system (pykrx)" in render_markdown(payload, lang="en")
+
+    def test_login_failure_stops_and_blocks_until_env_changes(self):
+        import time
+
+        import generate_kr_dashboard as gen
+
+        calls = []
+
+        def fetch(start, end, market):
+            calls.append(market)
+            raise pykrx_flows.PykrxLoginError("login failed")
+
+        with tempfile.TemporaryDirectory() as d:
+            marker, env = Path(d) / "cache" / "m", Path(d) / ".env"
+            env.write_text("KRX_ID=x\n", encoding="utf-8")
+            old = time.time() - 60
+            os.utime(env, (old, old))
+            assert gen.load_flows_pykrx(fetch=fetch, marker=marker, env_file=env) == {}
+            assert calls == ["KOSPI"]  # no second market after a login failure
+            assert marker.is_file()
+            assert pykrx_flows.login_blocked(marker, env)
+            assert gen.load_flows_pykrx(fetch=fetch, marker=marker, env_file=env) == {}
+            assert calls == ["KOSPI"]  # blocked: no new attempt
+            os.utime(env, (time.time() + 5, time.time() + 5))  # credentials edited
+            assert not pykrx_flows.login_blocked(marker, env)
