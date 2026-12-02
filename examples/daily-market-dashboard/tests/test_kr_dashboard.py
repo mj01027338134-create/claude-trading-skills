@@ -1,0 +1,616 @@
+"""Tests for the Korean market dashboard (kr_market package + generator)."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from generate_dashboard import _t
+from kr_market.analysis import (
+    breadth_metrics,
+    breadth_zone,
+    exposure_guidance,
+    index_trend,
+    sector_strength,
+    vcp_candidates,
+)
+from kr_market.render import render_markdown
+from kr_market.universe import UNIVERSE, yahoo_symbol
+
+
+def _dates(n: int) -> pd.DatetimeIndex:
+    return pd.bdate_range("2025-01-01", periods=n)
+
+
+def _series(values) -> pd.Series:
+    values = np.asarray(values, dtype=float)
+    return pd.Series(values, index=_dates(len(values)))
+
+
+class TestUniverse(unittest.TestCase):
+    def test_codes_are_unique_six_digits(self):
+        codes = [u["code"] for u in UNIVERSE]
+        assert len(codes) == len(set(codes))
+        assert all(len(c) == 6 and c.isdigit() for c in codes)
+
+    def test_yahoo_symbol_suffix(self):
+        assert yahoo_symbol({"code": "005930", "market": "KOSPI"}) == "005930.KS"
+        assert yahoo_symbol({"code": "247540", "market": "KOSDAQ"}) == "247540.KQ"
+
+
+class TestIndexTrend(unittest.TestCase):
+    def test_steady_uptrend_is_bullish(self):
+        res = index_trend(_series(np.linspace(2000, 3000, 260)))
+        assert res["regime"] == "bullish"
+        assert res["score"] == 5
+        assert res["chg_1d"] > 0
+        assert res["dist_52w_high"] == 0.0
+
+    def test_steady_downtrend_is_bearish(self):
+        res = index_trend(_series(np.linspace(3000, 2000, 260)))
+        assert res["regime"] == "bearish"
+        assert res["score"] == 0
+        assert res["dist_52w_high"] < -30
+
+    def test_short_history_returns_none_mas(self):
+        res = index_trend(_series(np.linspace(100, 110, 30)))
+        assert res["ma200"] is None
+        assert res["regime"] in {"bullish", "neutral", "bearish"}
+
+
+class TestBreadth(unittest.TestCase):
+    def test_all_rising_gives_high_score(self):
+        idx = _dates(260)
+        closes = pd.DataFrame({f"T{i}": np.linspace(100, 200 + i, 260) for i in range(10)}, index=idx)
+        res = breadth_metrics(closes)
+        assert res["pct_above_ma50"] == 100.0
+        assert res["advancers"] == 10 and res["decliners"] == 0
+        assert res["composite"] >= 90
+        assert res["zone"] == "strong"
+
+    def test_all_falling_gives_low_score(self):
+        idx = _dates(260)
+        closes = pd.DataFrame({f"T{i}": np.linspace(200, 100 - i, 260) for i in range(10)}, index=idx)
+        res = breadth_metrics(closes)
+        assert res["pct_above_ma200"] == 0.0
+        assert res["composite"] <= 10
+        assert res["zone"] == "weak_extreme"
+
+    def test_zone_boundaries(self):
+        assert breadth_zone(85) == "strong"
+        assert breadth_zone(65) == "healthy"
+        assert breadth_zone(50) == "neutral"
+        assert breadth_zone(30) == "weak"
+        assert breadth_zone(10) == "weak_extreme"
+
+
+class TestSectorStrength(unittest.TestCase):
+    def test_ranks_rising_sector_first(self):
+        idx = _dates(60)
+        closes = pd.DataFrame(
+            {
+                "A1": np.linspace(100, 150, 60),
+                "A2": np.linspace(100, 140, 60),
+                "B1": np.linspace(100, 80, 60),
+            },
+            index=idx,
+        )
+        res = sector_strength(closes, {"A1": "반도체", "A2": "반도체", "B1": "화학"})
+        assert res[0]["sector"] == "반도체"
+        assert res[0]["count"] == 2
+        assert res[-1]["sector"] == "화학"
+        assert res[0]["ret_20d"] > 0 > res[-1]["ret_20d"]
+
+
+def _vcp_like_ohlcv(n: int = 260) -> pd.DataFrame:
+    """Uptrend followed by a tight 20-day base just under the high."""
+    rng = np.random.default_rng(0)
+    trend = np.linspace(50, 100, n - 20)
+    base = 99 + rng.uniform(-1.0, 1.0, 20)
+    close = np.concatenate([trend + rng.normal(0, 1.5, n - 20), base])
+    high = close * 1.01
+    low = close * 0.99
+    vol = np.concatenate([np.full(n - 20, 1_000_000.0), np.full(20, 500_000.0)])
+    return pd.DataFrame(
+        {"Open": close, "High": high, "Low": low, "Close": close, "Volume": vol},
+        index=_dates(n),
+    )
+
+
+class TestVcp(unittest.TestCase):
+    def test_detects_tight_base_in_uptrend(self):
+        data = {"GOOD": _vcp_like_ohlcv()}
+        down = _vcp_like_ohlcv()
+        down[["Open", "High", "Low", "Close"]] = down[["Open", "High", "Low", "Close"]].values[::-1]
+        data["DOWN"] = down
+        res = vcp_candidates(data)
+        tickers = [r["ticker"] for r in res]
+        assert "GOOD" in tickers
+        assert "DOWN" not in tickers
+        good = res[tickers.index("GOOD")]
+        assert 0 <= good["score"] <= 100
+        assert good["dist_pivot_pct"] <= 0
+
+    def test_short_history_skipped(self):
+        assert vcp_candidates({"X": _vcp_like_ohlcv(100)}) == []
+
+
+class TestExposure(unittest.TestCase):
+    def test_bullish_and_strong_is_high(self):
+        lo, hi = exposure_guidance("bullish", 85)
+        assert hi == 100 and lo >= 70
+
+    def test_bearish_and_weak_is_low(self):
+        lo, hi = exposure_guidance("bearish", 15)
+        assert hi <= 30
+
+
+class TestRender(unittest.TestCase):
+    def _payload(self):
+        trend = index_trend(_series(np.linspace(2000, 3000, 260)))
+        return {
+            "as_of": "2026-11-27",
+            "indices": {"KOSPI": trend, "KOSDAQ": trend},
+            "macro": {"USD/KRW": {"last": 1400.0, "chg_1d": 0.2, "chg_20d": -1.0}},
+            "breadth": {
+                "universe_size": 100,
+                "pct_above_ma20": 55.0,
+                "pct_above_ma50": 60.0,
+                "pct_above_ma200": 70.0,
+                "advancers": 60,
+                "decliners": 40,
+                "new_highs": 5,
+                "new_lows": 1,
+                "composite": 64.0,
+                "zone": "healthy",
+            },
+            "sectors": [
+                {"sector": "반도체", "count": 5, "ret_5d": 3.0, "ret_20d": 8.0, "pct_above_ma50": 80.0},
+                {"sector": "화학", "count": 3, "ret_5d": -2.0, "ret_20d": -5.0, "pct_above_ma50": 20.0},
+            ],
+            "vcp": [
+                {"ticker": "005930.KS", "name": "삼성전자", "sector": "반도체", "score": 72.5,
+                 "close": 100000.0, "pivot": 102000.0, "dist_pivot_pct": -2.0, "contraction": 0.6},
+            ],
+            "exposure": (60, 80),
+            "missing": ["999999.KS"],
+        }
+
+    def test_korean_render(self):
+        md = render_markdown(self._payload(), lang="ko")
+        assert "한국 시장 데일리 대시보드" in md
+        assert "2026-11-27" in md
+        assert "KOSPI" in md and "KOSDAQ" in md
+        assert "삼성전자" in md
+        assert "반도체" in md
+        assert "60–80%" in md
+        assert "강세" in md
+
+    def test_english_render(self):
+        md = render_markdown(self._payload(), lang="en")
+        assert "Korea Market Daily Dashboard" in md
+        assert "Healthy" in md
+
+    def test_empty_sections(self):
+        p = self._payload()
+        p["vcp"] = []
+        p["sectors"] = []
+        md = render_markdown(p, lang="ko")
+        assert "VCP 후보 종목이 없습니다" in md
+
+
+class TestUsDashboardKorean(unittest.TestCase):
+    def test_ko_labels_exist(self):
+        assert _t("ko", "title") == "데일리 마켓 대시보드"
+
+    def test_generate_markdown_in_korean(self):
+        from generate_dashboard import generate_markdown
+
+        results = {k: {"data": None} for k in
+                   ["FTD Detector", "Uptrend Analyzer", "Market Breadth", "Theme Detector", "VCP Screener"]}
+        md = generate_markdown(results, date(2026, 11, 30), lang="ko")
+        assert "데일리 마켓 대시보드" in md
+        assert "VCP 후보 종목" in md
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# FTD (reuses skills/ftd-detector)
+# ---------------------------------------------------------------------------
+
+from kr_market.flows import _streak, flow_summary, load_flows_csv, normalize_flows  # noqa: E402
+from kr_market.ftd import _krx_previous_session, detect_ftd, to_history  # noqa: E402
+
+
+def _ftd_frame(ftd_gain: float = 0.02, ftd_volume: float = 2000.0) -> pd.DataFrame:
+    """120-bar uptrend, 10-day ~12% correction, rally day 1-3, then the day-4 candidate."""
+    up = list(np.linspace(80, 100, 120))
+    down = [100 * (1 - 0.0125 * i) for i in range(1, 11)]  # 98.75 .. 87.5
+    rally = [down[-1] * 1.005, down[-1] * 1.008, down[-1] * 1.010]
+    closes = up + down + rally + [rally[-1] * (1 + ftd_gain)]
+    vols = [1000.0] * (len(closes) - 1) + [ftd_volume]
+    c = np.array(closes)
+    return pd.DataFrame(
+        {"Open": c, "High": c * 1.003, "Low": c * 0.997, "Close": c, "Volume": vols},
+        index=_dates(len(c)),
+    )
+
+
+class TestKrFtd(unittest.TestCase):
+    def test_to_history_format(self):
+        h = to_history(_ftd_frame())
+        assert h[0]["date"] == "2025-01-01"
+        assert set(h[0]) == {"date", "open", "high", "low", "close", "volume"}
+
+    def test_to_history_nan_becomes_none(self):
+        df = _ftd_frame()
+        df.iloc[5, df.columns.get_loc("Low")] = np.nan
+        assert to_history(df)[5]["low"] is None
+
+    def test_krx_previous_session(self):
+        assert _krx_previous_session("XKRX", ["a", "b", "c"], 2, order="chronological") == (1, "previous_session")
+        assert _krx_previous_session("XKRX", ["a", "b"], 0, order="chronological") == (None, "unavailable")
+
+    def test_ftd_confirmed_on_day4_volume_gain(self):
+        res = detect_ftd(_ftd_frame(), _ftd_frame())
+        assert res["kospi"]["state"] == "FTD_CONFIRMED", res
+        assert res["combined_state"] == "FTD_CONFIRMED"
+        assert res["dual_confirmation"] is True
+        assert res["kospi"]["ftd_day"] == 4
+        assert res["ftd_index"] == "Both"
+        assert isinstance(res["quality_score"], (int, float))
+
+    def test_no_ftd_without_volume(self):
+        res = detect_ftd(_ftd_frame(ftd_volume=500.0), _ftd_frame(ftd_volume=500.0))
+        assert res["kospi"]["state"] != "FTD_CONFIRMED"
+
+    def test_calendar_patch_is_restored(self):
+        from kr_market.ftd import _load_modules
+
+        rally_tracker, _ = _load_modules()
+        before = rally_tracker.previous_full_session_index
+        detect_ftd(_ftd_frame(), _ftd_frame())
+        assert rally_tracker.previous_full_session_index is before
+
+    def test_short_history_error(self):
+        assert "error" in detect_ftd(_ftd_frame().iloc[:30], None)
+
+
+# ---------------------------------------------------------------------------
+# Investor flows
+# ---------------------------------------------------------------------------
+
+
+def _krx_raw(n: int = 25) -> pd.DataFrame:
+    dates = [d.strftime("%Y/%m/%d") for d in _dates(n)][::-1]  # KRX exports newest first
+    return pd.DataFrame(
+        {
+            "일자": dates,
+            "기관 합계": [f"{v:,}" for v in [200_000_000_000] * n],
+            "기타법인": ["0"] * n,
+            "개인": [f"{v:,}" for v in [-500_000_000_000] * n],
+            "외국인 합계": [f"{v:,}" for v in [300_000_000_000] * n],
+            "전체": ["0"] * n,
+        }
+    )
+
+
+class TestFlows(unittest.TestCase):
+    def test_normalize_krx_won_to_eok(self):
+        df = normalize_flows(_krx_raw())
+        assert list(df.columns) == ["foreign", "institution", "individual"]
+        assert df.index.is_monotonic_increasing
+        assert df["foreign"].iloc[-1] == 3000.0  # 3,000억
+        assert df["individual"].iloc[-1] == -5000.0
+
+    def test_explicit_unit(self):
+        raw = pd.DataFrame({"date": ["2026-11-27"], "foreign": [1500], "institution": [-200], "individual": [-1300]})
+        assert normalize_flows(raw, unit="eok")["foreign"].iloc[0] == 1500.0
+        assert normalize_flows(raw, unit="million")["foreign"].iloc[0] == 15.0
+
+    def test_missing_column_raises(self):
+        with self.assertRaises(ValueError):
+            normalize_flows(pd.DataFrame({"일자": ["2026-11-27"], "개인": [1]}))
+
+    def test_streak(self):
+        assert _streak(pd.Series([-1, 2, 3, 4])) == 3
+        assert _streak(pd.Series([5, -1, -2])) == -2
+        assert _streak(pd.Series([1, 0])) == 0
+
+    def test_summary_and_bias(self):
+        s = flow_summary(normalize_flows(_krx_raw()))
+        assert s["foreign"]["sum_5d"] == 15000.0
+        assert s["foreign"]["streak"] == 25
+        assert s["bias"] == "smart_money_buying"
+
+    def test_load_cp949_csv(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "kospi.csv"
+            _krx_raw().to_csv(path, index=False, encoding="cp949")
+            assert load_flows_csv(path)["institution"].iloc[0] == 2000.0
+
+
+class TestRenderFtdFlows(unittest.TestCase):
+    def test_sections_render(self):
+        payload = TestRender()._payload()
+        payload["ftd"] = detect_ftd(_ftd_frame(), _ftd_frame())
+        payload["flows"] = {"KOSPI": flow_summary(normalize_flows(_krx_raw()))}
+        md = render_markdown(payload, lang="ko")
+        assert "FTD (팔로스루 데이) 판정" in md
+        assert "🟢 FTD 확인" in md
+        assert "외국인·기관 5일 동반 순매수" in md
+        assert "25일 순매수" in md
+        assert "수급 기준일이 지수 기준일" in md  # synthetic flow date != as_of
+
+    def test_no_flows_hint(self):
+        md = render_markdown(TestRender()._payload(), lang="ko")
+        assert "수급 데이터 없음" in md
+
+    def test_ftd_error_render(self):
+        payload = TestRender()._payload()
+        payload["ftd"] = {"error": "Insufficient KOSPI history"}
+        assert "FTD 판정 불가" in render_markdown(payload, lang="ko")
+
+
+# ---------------------------------------------------------------------------
+# KRX Open API client (offline, fake fetcher)
+# ---------------------------------------------------------------------------
+
+import tempfile  # noqa: E402
+from datetime import date as _date  # noqa: E402
+
+from kr_market import krx  # noqa: E402
+from kr_market.analysis import size_tiers  # noqa: E402
+
+
+def _stk(code, close, chg="0", name="테스트", sect="", value="1000"):
+    return {"ISU_CD": code, "ISU_NM": name, "SECT_TP_NM": sect, "TDD_OPNPRC": str(close),
+            "TDD_HGPRC": str(close), "TDD_LWPRC": str(close), "TDD_CLSPRC": str(close),
+            "ACC_TRDVOL": "100", "ACC_TRDVAL": value, "MKTCAP": "1,000", "CMPPREVDD_PRC": chg}
+
+
+class TestKrx(unittest.TestCase):
+    def test_weekdays_back(self):
+        days = krx.weekdays_back(_date(2026, 11, 30), 3)  # Monday
+        assert days == [_date(2026, 11, 26), _date(2026, 11, 27), _date(2026, 11, 30)]
+
+    def test_store_caches_and_skips_recent_empty(self):
+        calls = []
+
+        def fake(path, d):
+            calls.append((path, d))
+            return [] if d in ("20261130", "20261003") else [{"x": d}]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = krx.KrxStore(fake, Path(tmp), today=_date(2026, 11, 30))
+            assert store.rows("kospi_stk", _date(2026, 11, 27)) == [{"x": "20261127"}]
+            store.rows("kospi_stk", _date(2026, 11, 27))
+            assert len(calls) == 1  # second read from cache
+            store.rows("kospi_stk", _date(2026, 11, 30))  # today, empty: not cached
+            store.rows("kospi_stk", _date(2026, 11, 30))
+            assert len(calls) == 3
+            store.rows("kospi_stk", _date(2026, 10, 3))  # old holiday: cached as empty
+            store.rows("kospi_stk", _date(2026, 10, 3))
+            assert len(calls) == 4
+
+    def test_common_stock_filter(self):
+        assert krx.is_common_stock(_stk("005930", 1))
+        assert not krx.is_common_stock(_stk("005935", 1))  # preferred
+        assert not krx.is_common_stock(_stk("12345K", 1))
+        assert not krx.is_common_stock(_stk("123450", 1, sect="SPAC(소속부없음)"))
+        assert not krx.is_common_stock(_stk("123450", 1, sect="관리종목(소속부없음)"))
+        assert not krx.is_common_stock(_stk("123450", 1, name="하나스팩10호"))
+
+    def test_index_frame(self):
+        daily = {_date(2026, 11, 27): [
+            {"IDX_NM": "코스피 (외국주포함)", "CLSPRC_IDX": ""},
+            {"IDX_NM": "코스피", "OPNPRC_IDX": "4728.80", "HGPRC_IDX": "4922.94", "LWPRC_IDX": "4682.43",
+             "CLSPRC_IDX": "4915.68", "ACC_TRDVOL": "187555842"},
+        ], _date(2026, 11, 29): []}
+        df = krx.index_frame(daily, "코스피")
+        assert len(df) == 1 and df["Close"].iloc[0] == 4915.68 and df["Volume"].iloc[0] == 187555842
+
+    def test_split_back_adjustment(self):
+        # 1:10 split on day 3: close 100000 -> 10500, change vs adjusted base +500
+        days = [_date(2026, 11, d) for d in (24, 25, 26, 27)]
+        rows = [[_stk("000010", 99000)], [_stk("000010", 100000, "1000")],
+                [_stk("000010", 10500, "500")], [_stk("000010", 10600, "100")]]
+        panels, meta = krx.stock_panel({"KOSPI": dict(zip(days, rows))})
+        adj = krx.adjust_prices(panels)["Close"]["000010"].tolist()
+        assert adj == [9900.0, 10000.0, 10500.0, 10600.0]
+        assert meta["000010"]["market"] == "KOSPI"
+
+    def test_no_adjustment_without_event(self):
+        days = [_date(2026, 11, d) for d in (26, 27)]
+        rows = [[_stk("000020", 1000)], [_stk("000020", 1100, "100")]]
+        panels, _ = krx.stock_panel({"KOSDAQ": dict(zip(days, rows))})
+        assert krx.adjust_prices(panels)["Close"]["000020"].tolist() == [1000.0, 1100.0]
+
+    def test_halted_zero_price_is_missing(self):
+        days = [_date(2026, 11, d) for d in (26, 27)]
+        rows = [[_stk("000030", 1000)], [_stk("000030", 0)]]
+        panels, _ = krx.stock_panel({"KOSPI": dict(zip(days, rows))})
+        assert np.isnan(panels["Close"]["000030"].iloc[-1])
+
+    def test_auth_error_raises(self):
+        class Resp:
+            status_code = 401
+
+        class Sess:
+            headers: dict = {}
+
+            def get(self, *a, **k):
+                return Resp()
+
+        import requests as _rq
+        orig = _rq.Session
+        _rq.Session = Sess
+        try:
+            with self.assertRaises(krx.KrxError):
+                krx.make_fetcher("k")("idx/kospi_dd_trd", "20261127")
+        finally:
+            _rq.Session = orig
+
+
+class TestSizeTiers(unittest.TestCase):
+    def test_tiers_split_by_mktcap(self):
+        idx = _dates(60)
+        cols = {f"C{i:03d}": np.linspace(100, 110 if i < 100 else 90, 60) for i in range(350)}
+        closes = pd.DataFrame(cols, index=idx)
+        mktcap = pd.Series({c: 1e12 - i for i, c in enumerate(cols)})
+        res = {r["tier"]: r for r in size_tiers(closes, mktcap)}
+        assert res["large"]["count"] == 100 and res["mid"]["count"] == 200 and res["small"]["count"] == 50
+        assert res["large"]["ret_20d"] > 0 > res["small"]["ret_20d"]
+
+    def test_render_tiers_and_source(self):
+        payload = TestRender()._payload()
+        payload["source"] = "krx"
+        payload["tiers"] = [{"tier": "large", "count": 100, "ret_5d": 1.0, "ret_20d": 2.0, "pct_above_ma50": 40.0}]
+        md = render_markdown(payload, lang="ko")
+        assert "시가총액 규모별" in md and "대형주 (상위 100)" in md and "KRX Open API" in md
+
+
+class TestVcpPinned(unittest.TestCase):
+    def test_pinned_price_excluded(self):
+        df = _vcp_like_ohlcv()
+        flat = df.copy()
+        flat.iloc[-20:, flat.columns.get_loc("Close")] = 99.0
+        flat.iloc[-20:, flat.columns.get_loc("High")] = 99.0
+        flat.iloc[-20:, flat.columns.get_loc("Low")] = 98.9
+        assert vcp_candidates({"PIN": flat}) == []
+        assert [r["ticker"] for r in vcp_candidates({"GOOD": df})] == ["GOOD"]
+
+    def test_krx_note_render(self):
+        payload = TestRender()._payload()
+        payload["source"] = "krx"
+        md = render_markdown(payload, lang="ko")
+        assert "우선주·스팩·관리종목 제외" in md and "대형·중형주 샘플이며" not in md
+
+
+# ---------------------------------------------------------------------------
+# pykrx investor flows (offline, fake fetch)
+# ---------------------------------------------------------------------------
+
+import argparse  # noqa: E402
+import os  # noqa: E402
+from unittest import mock  # noqa: E402
+
+from kr_market import pykrx_flows  # noqa: E402
+
+
+def _pykrx_frame(n: int = 25, foreign: int = 300_000_000_000) -> pd.DataFrame:
+    """Shape of pykrx get_market_trading_value_by_date(..., 'KOSPI'): 원, index 날짜."""
+    idx = pd.Index(_dates(n), name="날짜")
+    return pd.DataFrame(
+        {
+            "기관합계": [-100_000_000_000] * n,
+            "기타법인": [0] * n,
+            "개인": [-200_000_000_000] * n,
+            "외국인합계": [foreign] * n,
+            "전체": [0] * n,
+        },
+        index=idx,
+    )
+
+
+class TestPykrxFlows(unittest.TestCase):
+    def test_market_flows_normalizes_won(self):
+        calls = []
+
+        def fetch(start, end, market):
+            calls.append((start, end, market))
+            return _pykrx_frame()
+
+        df = pykrx_flows.market_flows("KOSPI", end=date(2026, 11, 30), fetch=fetch)
+        assert calls == [("20261016", "20261130", "KOSPI")]
+        assert df["foreign"].iloc[-1] == 3000.0
+        assert df["institution"].iloc[-1] == -1000.0
+        assert df["individual"].iloc[-1] == -2000.0
+
+    def test_empty_response_raises(self):
+        with self.assertRaises(pykrx_flows.PykrxError):
+            pykrx_flows.market_flows("KOSPI", fetch=lambda *a: pd.DataFrame())
+
+    def test_has_credentials(self):
+        with mock.patch.dict(os.environ, {"KRX_ID": "", "KRX_PW": ""}):
+            assert not pykrx_flows.has_credentials()
+        with mock.patch.dict(os.environ, {"KRX_ID": "u", "KRX_PW": "p"}):
+            assert pykrx_flows.has_credentials()
+
+    def test_generator_loads_both_markets(self):
+        import generate_kr_dashboard as gen
+
+        def fetch(start, end, market):
+            return _pykrx_frame(foreign=300_000_000_000 if market == "KOSPI" else -50_000_000_000)
+
+        with tempfile.TemporaryDirectory() as d:
+            flows = gen.load_flows_pykrx(fetch=fetch, marker=Path(d) / "m", env_file=Path(d) / ".env")
+        assert set(flows) == {"KOSPI", "KOSDAQ"}
+        assert flows["KOSPI"]["source"] == "pykrx"
+        assert flows["KOSDAQ"]["foreign"]["today"] == -500.0
+
+    def test_generator_skips_failed_market(self):
+        import generate_kr_dashboard as gen
+
+        def fetch(start, end, market):
+            return _pykrx_frame() if market == "KOSPI" else pd.DataFrame()
+
+        with tempfile.TemporaryDirectory() as d:
+            flows = gen.load_flows_pykrx(fetch=fetch, marker=Path(d) / "m", env_file=Path(d) / ".env")
+        assert set(flows) == {"KOSPI"}
+
+    def test_csv_fills_markets_without_credentials(self):
+        import generate_kr_dashboard as gen
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "kospi.csv"
+            _krx_raw().to_csv(path, index=False, encoding="utf-8-sig")
+            args = argparse.Namespace(flows_source="auto", flows_kospi=path,
+                                      flows_kosdaq=Path(d) / "none.csv", flows_unit="auto")
+            with mock.patch.dict(os.environ, {"KRX_ID": "", "KRX_PW": ""}):
+                flows = gen.load_flows(args)
+        assert set(flows) == {"KOSPI"}
+        assert flows["KOSPI"]["source"] == "csv"
+
+    def test_render_shows_source(self):
+        payload = TestRender()._payload()
+        payload["flows"] = {"KOSPI": {**flow_summary(normalize_flows(_krx_raw())), "source": "pykrx"}}
+        assert "출처: KRX 정보데이터시스템 (pykrx)" in render_markdown(payload, lang="ko")
+        assert "source: KRX data system (pykrx)" in render_markdown(payload, lang="en")
+
+    def test_login_failure_stops_and_blocks_until_env_changes(self):
+        import time
+
+        import generate_kr_dashboard as gen
+
+        calls = []
+
+        def fetch(start, end, market):
+            calls.append(market)
+            raise pykrx_flows.PykrxLoginError("login failed")
+
+        with tempfile.TemporaryDirectory() as d:
+            marker, env = Path(d) / "cache" / "m", Path(d) / ".env"
+            env.write_text("KRX_ID=x\n", encoding="utf-8")
+            old = time.time() - 60
+            os.utime(env, (old, old))
+            assert gen.load_flows_pykrx(fetch=fetch, marker=marker, env_file=env) == {}
+            assert calls == ["KOSPI"]  # no second market after a login failure
+            assert marker.is_file()
+            assert pykrx_flows.login_blocked(marker, env)
+            assert gen.load_flows_pykrx(fetch=fetch, marker=marker, env_file=env) == {}
+            assert calls == ["KOSPI"]  # blocked: no new attempt
+            os.utime(env, (time.time() + 5, time.time() + 5))  # credentials edited
+            assert not pykrx_flows.login_blocked(marker, env)

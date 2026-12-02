@@ -17,3 +17,6 @@ logs/
 
 # Knowledge (auto-generated, not committed)
 knowledge/daily_dashboard_*.md
+knowledge/kr_daily_dashboard_*
+flows/
+cache/
