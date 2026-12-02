@@ -614,3 +614,69 @@ class TestPykrxFlows(unittest.TestCase):
             assert calls == ["KOSPI"]  # blocked: no new attempt
             os.utime(env, (time.time() + 5, time.time() + 5))  # credentials edited
             assert not pykrx_flows.login_blocked(marker, env)
+
+
+# ---------------------------------------------------------------------------
+# Flow date synced to the index as-of date
+# ---------------------------------------------------------------------------
+
+
+def _pykrx_frame_until(end: str, n: int = 25) -> pd.DataFrame:
+    idx = pd.Index(pd.bdate_range(end=end, periods=n), name="날짜")
+    vals = np.arange(1, n + 1, dtype=float) * 1e9  # day k -> k * 10억원
+    return pd.DataFrame(
+        {"기관합계": -vals, "기타법인": 0.0, "개인": -vals, "외국인합계": vals, "전체": 0.0}, index=idx
+    )
+
+
+class TestFlowAsOfSync(unittest.TestCase):
+    def test_clip_flows_drops_rows_after_as_of(self):
+        from kr_market.flows import clip_flows
+
+        df = normalize_flows(_pykrx_frame_until("2026-12-02").reset_index(), unit="won")
+        clipped = clip_flows(df, date(2026, 12, 1))
+        assert clipped.index[-1] == pd.Timestamp("2026-12-01")
+        assert len(clipped) == len(df) - 1
+        assert clip_flows(df, None).equals(df)
+
+    def test_market_as_of_uses_kospi_last_date(self):
+        import generate_kr_dashboard as gen
+
+        kospi = pd.DataFrame({"Close": [1.0, 2.0]}, index=pd.to_datetime(["2026-11-30", "2026-12-01"]))
+        closes = pd.DataFrame({"A": [1.0]}, index=pd.to_datetime(["2026-12-02"]))
+        assert gen.market_as_of({"indices": {"KOSPI": kospi}, "closes": closes}) == date(2026, 12, 1)
+        assert gen.market_as_of({"indices": {}, "closes": closes}) == date(2026, 12, 2)
+
+    def test_pykrx_flows_end_at_index_date(self):
+        import generate_kr_dashboard as gen
+
+        ends = []
+
+        def fetch(start, end, market):
+            ends.append(end)
+            return _pykrx_frame_until("2026-12-02")  # source already has the newer day
+
+        with tempfile.TemporaryDirectory() as d:
+            flows = gen.load_flows_pykrx(
+                fetch=fetch, marker=Path(d) / "m", env_file=Path(d) / ".env", as_of=date(2026, 12, 1)
+            )
+        assert ends == ["20261201", "20261201"]
+        assert flows["KOSPI"]["as_of"] == "2026-12-01"
+        assert flows["KOSPI"]["foreign"]["today"] == 240.0  # day 24 of 25 -> 240억원
+
+    def test_csv_flows_clipped_to_index_date(self):
+        import generate_kr_dashboard as gen
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "kospi.csv"
+            _pykrx_frame_until("2026-12-02").reset_index().to_csv(path, index=False, encoding="utf-8-sig")
+            args = argparse.Namespace(flows_source="csv", flows_kospi=path,
+                                      flows_kosdaq=Path(d) / "none.csv", flows_unit="won")
+            flows = gen.load_flows(args, as_of=date(2026, 12, 1))
+        assert flows["KOSPI"]["as_of"] == "2026-12-01"
+
+    def test_payload_has_no_stale_warning_after_sync(self):
+        payload = TestRender()._payload()
+        df = normalize_flows(_pykrx_frame_until(payload["as_of"]).reset_index(), unit="won")
+        payload["flows"] = {"KOSPI": flow_summary(df)}
+        assert "수급 기준일이 지수 기준일" not in render_markdown(payload, lang="ko")
