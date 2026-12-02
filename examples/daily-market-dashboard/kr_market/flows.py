@@ -8,6 +8,7 @@ with the same meaning also work. Values are normalized to 억원.
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +84,13 @@ def _streak(s: pd.Series) -> int:
         else:
             break
     return n * sign
+
+
+def clip_flows(df: pd.DataFrame, as_of: date | None) -> pd.DataFrame:
+    """Drop flow rows after ``as_of`` so flows share the index/breadth date."""
+    if as_of is None or df is None or df.empty:
+        return df
+    return df[df.index <= pd.Timestamp(as_of)]
 
 
 def flow_summary(df: pd.DataFrame) -> dict[str, Any]:

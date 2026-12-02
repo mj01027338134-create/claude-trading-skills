@@ -47,7 +47,7 @@ from kr_market.analysis import (  # noqa: E402
     size_tiers,
     vcp_candidates,
 )
-from kr_market.flows import flow_summary, load_flows_csv  # noqa: E402
+from kr_market.flows import clip_flows, flow_summary, load_flows_csv  # noqa: E402
 from kr_market.ftd import detect_ftd  # noqa: E402
 from kr_market.render import render_markdown  # noqa: E402
 from kr_market.universe import INDICES, MACRO, UNIVERSE, alternate_symbol, yahoo_symbol  # noqa: E402
@@ -185,6 +185,13 @@ def load_krx(key: str, cache_dir: Path = krx.DEFAULT_CACHE, lookback: int = KRX_
 # ---------------------------------------------------------------------------
 
 
+def market_as_of(data: dict[str, Any]) -> date:
+    """Latest session of the index/breadth data (KOSPI, else the stock panel)."""
+    kospi_df = data["indices"].get("KOSPI")
+    last = kospi_df.index[-1] if kospi_df is not None and not kospi_df.empty else data["closes"].index[-1]
+    return pd.Timestamp(last).date()
+
+
 def build_payload(
     data: dict[str, Any],
     macro: dict[str, pd.DataFrame],
@@ -214,7 +221,7 @@ def build_payload(
     exposure = exposure_guidance(kospi["regime"], breadth["composite"]) if kospi and breadth else None
 
     kospi_df = data["indices"].get("KOSPI")
-    as_of = (kospi_df.index[-1] if kospi_df is not None else closes.index[-1]).date().isoformat()
+    as_of = market_as_of(data).isoformat()
 
     ftd = detect_ftd(kospi_df, data["indices"].get("KOSDAQ"))
     if ftd.get("error"):
@@ -244,15 +251,22 @@ def load_flows_pykrx(
     fetch: pykrx_flows.Fetch | None = None,
     marker: Path = PYKRX_LOGIN_MARKER,
     env_file: Path = ROOT / ".env",
+    as_of: date | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Market-wide KOSPI/KOSDAQ investor flows via pykrx (KRX login)."""
+    """Market-wide KOSPI/KOSDAQ investor flows via pykrx (KRX login), up to ``as_of``.
+
+    The KRX data system publishes flows the same day while the Open API index and
+    stock data trail by one session, so flows are fetched and clipped to the
+    index/breadth date to keep every section on one date.
+    """
     flows: dict[str, dict[str, Any]] = {}
     if pykrx_flows.login_blocked(marker, env_file):
         logger.warning("pykrx skipped: last KRX login failed; edit KRX_ID/KRX_PW in .env to retry")
         return flows
     for market in pykrx_flows.MARKETS:
         try:
-            summary = flow_summary(pykrx_flows.market_flows(market, fetch=fetch))
+            df = pykrx_flows.market_flows(market, end=as_of, fetch=fetch)
+            summary = flow_summary(clip_flows(df, as_of))
         except pykrx_flows.PykrxLoginError as exc:
             pykrx_flows.record_login_failure(marker)
             logger.warning("pykrx: %s", exc)
@@ -270,8 +284,8 @@ def load_flows_pykrx(
     return flows
 
 
-def load_flows(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
-    """Investor flows: pykrx when credentials are set (auto), CSV for missing markets."""
+def load_flows(args: argparse.Namespace, as_of: date | None = None) -> dict[str, dict[str, Any]]:
+    """Investor flows up to ``as_of``: pykrx when credentials are set (auto), CSV for missing markets."""
     flows: dict[str, dict[str, Any]] = {}
     use_pykrx = args.flows_source == "pykrx" or (
         args.flows_source == "auto" and pykrx_flows.has_credentials()
@@ -281,7 +295,7 @@ def load_flows(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
         if pykrx_flows.login_blocked(PYKRX_LOGIN_MARKER, ROOT / ".env"):
             logger.warning("pykrx skipped: last KRX login failed; edit KRX_ID/KRX_PW in .env to retry")
         elif pykrx_flows.available():
-            flows.update(load_flows_pykrx())
+            flows.update(load_flows_pykrx(as_of=as_of))
         else:
             logger.warning("pykrx flows need `pip install pykrx` and KRX_ID/KRX_PW in .env")
     if args.flows_source == "pykrx":
@@ -289,7 +303,7 @@ def load_flows(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
     for market, path in (("KOSPI", args.flows_kospi), ("KOSDAQ", args.flows_kosdaq)):
         if market not in flows and path.is_file():
             try:
-                summary = flow_summary(load_flows_csv(path, unit=args.flows_unit))
+                summary = flow_summary(clip_flows(load_flows_csv(path, unit=args.flows_unit), as_of))
             except (ValueError, OSError) as exc:
                 logger.warning("Cannot read %s flows (%s): %s", market, path.name, exc)
                 continue
@@ -344,7 +358,6 @@ def main() -> int:
         print("KRX_API_KEY is not set (.env or environment).", file=sys.stderr)
         return 1
 
-    flows = load_flows(args)
     if source == "krx":
         try:
             data = load_krx(key)
@@ -361,6 +374,9 @@ def main() -> int:
         print("No market data received (network issue?).", file=sys.stderr)
         return 1
 
+    # Flows follow the index/breadth date (KRX Open API trails by one session).
+    as_of = market_as_of(data)
+    flows = load_flows(args, as_of=as_of)
     macro = _download(list(MACRO.values()))
     payload = build_payload(data, macro, flows)
     md = render_markdown(payload, lang=args.lang)
