@@ -37,8 +37,9 @@ except ImportError as exc:  # pragma: no cover
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from kr_market import krx, pykrx_flows  # noqa: E402
+from kr_market import krx, krx_mdc, pykrx_flows  # noqa: E402
 from kr_market.analysis import (  # noqa: E402
+    advance_decline,
     breadth_metrics,
     exposure_guidance,
     index_trend,
@@ -165,6 +166,13 @@ def load_krx(key: str, cache_dir: Path = krx.DEFAULT_CACHE, lookback: int = KRX_
         c: {"name": raw_meta[c]["name"], "sector": SECTOR_BY_CODE.get(c, raw_meta[c]["market"])}
         for c in live
     }
+    # Daily up/down counts per market from KRX's change field (traded names only)
+    chg = panels["Chg"].where(panels["Close"].notna())
+    ad = {}
+    for market in ("KOSPI", "KOSDAQ"):
+        cols = [c for c in chg.columns if raw_meta[c]["market"] == market]
+        if cols:
+            ad[market] = advance_decline(chg[cols])
     logger.info("KRX: %d common stocks on %s, %d liquid for VCP",
                 len(live), closes.index[-1].date(), len(liquid))
     return {
@@ -176,6 +184,7 @@ def load_krx(key: str, cache_dir: Path = krx.DEFAULT_CACHE, lookback: int = KRX_
         "meta": meta,
         "sector_map": {c: SECTOR_BY_CODE[c] for c in live if c in SECTOR_BY_CODE},
         "mktcap": panels["MktCap"][live].ffill().iloc[-1],
+        "advance_decline": ad,
         "missing": [],
     }
 
@@ -236,6 +245,7 @@ def build_payload(
         "flows": flows or {},
         "macro": macro_out,
         "breadth": breadth,
+        "advance_decline": data.get("advance_decline") or {},
         "tiers": tiers,
         "sectors": sectors,
         "vcp": vcp,
@@ -297,7 +307,8 @@ def load_flows(args: argparse.Namespace, as_of: date | None = None) -> dict[str,
         elif pykrx_flows.available():
             flows.update(load_flows_pykrx(as_of=as_of))
         else:
-            logger.warning("pykrx flows need `pip install pykrx` and KRX_ID/KRX_PW in .env")
+            logger.warning("pykrx flows unavailable: not installed (`pip install pykrx`) "
+                           "or the KRX login failed/timed out")
     if args.flows_source == "pykrx":
         return flows
     for market, path in (("KOSPI", args.flows_kospi), ("KOSDAQ", args.flows_kosdaq)):
@@ -312,6 +323,53 @@ def load_flows(args: argparse.Namespace, as_of: date | None = None) -> dict[str,
                 flows[market] = summary
                 logger.info("%s flows loaded from CSV (as of %s)", market, summary["as_of"])
     return flows
+
+
+def load_derivative_flows(
+    post: krx_mdc.Post,
+    as_of: date,
+    cache_dir: Path = krx_mdc.DEFAULT_CACHE,
+) -> dict[str, Any]:
+    """Foreign KOSPI200 futures and program non-arbitrage flows, up to ``as_of``.
+
+    Any failure leaves the section out; the rest of the dashboard is unaffected.
+    """
+    out: dict[str, Any] = {}
+    try:
+        fut = clip_flows(krx_mdc.fetch_futures(post, as_of), as_of)
+        if summary := krx_mdc.futures_summary(fut):
+            out["futures"] = summary
+    except (krx_mdc.MdcError, KeyError, ValueError) as exc:
+        logger.warning("KOSPI200 futures flows unavailable: %s", exc)
+    program = {}
+    days = krx.weekdays_back(as_of, 28)
+    for market, mkt_id in krx_mdc.PROGRAM_MARKETS.items():
+        try:
+            df = clip_flows(krx_mdc.fetch_program(post, mkt_id, days, cache_dir=cache_dir), as_of)
+        except (krx_mdc.MdcError, KeyError, ValueError, OSError) as exc:
+            logger.warning("%s program trading unavailable: %s", market, exc)
+            continue
+        if summary := krx_mdc.program_summary(df):
+            program[market] = summary
+    if program:
+        out["program"] = program
+    if out:
+        logger.info("Derivative/program flows loaded (as of %s)", as_of)
+    return out
+
+
+def derivative_flows(args: argparse.Namespace, as_of: date) -> dict[str, Any]:
+    """Data-system flows when a pykrx login is usable; never triggers a blocked login."""
+    if args.flows_source == "csv" or not pykrx_flows.has_credentials():
+        return {}
+    if pykrx_flows.login_blocked(PYKRX_LOGIN_MARKER, ROOT / ".env"):
+        return {}
+    try:
+        post = pykrx_flows.mdc_poster()
+    except pykrx_flows.PykrxError as exc:
+        logger.warning("Futures/program flows skipped: %s", exc)
+        return {}
+    return load_derivative_flows(post, as_of)
 
 
 def cleanup_old(retention_days: int = RETENTION_DAYS) -> None:
@@ -377,8 +435,10 @@ def main() -> int:
     # Flows follow the index/breadth date (KRX Open API trails by one session).
     as_of = market_as_of(data)
     flows = load_flows(args, as_of=as_of)
+    derivatives = derivative_flows(args, as_of)
     macro = _download(list(MACRO.values()))
     payload = build_payload(data, macro, flows)
+    payload["derivatives"] = derivatives
     md = render_markdown(payload, lang=args.lang)
 
     out_dir: Path = args.output_dir

@@ -680,3 +680,186 @@ class TestFlowAsOfSync(unittest.TestCase):
         df = normalize_flows(_pykrx_frame_until(payload["as_of"]).reset_index(), unit="won")
         payload["flows"] = {"KOSPI": flow_summary(df)}
         assert "수급 기준일이 지수 기준일" not in render_markdown(payload, lang="ko")
+
+
+# ---------------------------------------------------------------------------
+# Advance/decline counts and 20-day ADR (등락비율)
+# ---------------------------------------------------------------------------
+
+
+class TestAdvanceDecline(unittest.TestCase):
+    def _chg(self, n=25, adv=3, dec=2, unch=1):
+        cols = [f"{i:06d}" for i in range(adv + dec + unch)]
+        row = [1.0] * adv + [-1.0] * dec + [0.0] * unch
+        return pd.DataFrame([row] * n, index=_dates(n), columns=cols)
+
+    def test_counts_and_adr(self):
+        from kr_market.analysis import advance_decline
+
+        ad = advance_decline(self._chg())
+        assert (ad["advancers"], ad["decliners"], ad["unchanged"]) == (3, 2, 1)
+        assert ad["adr_20"] == 150.0  # 60 / 40 * 100
+        assert ad["adv_20"] == 60 and ad["dec_20"] == 40
+        assert ad["zone"] == "overheated"
+
+    def test_halted_names_not_counted(self):
+        from kr_market.analysis import advance_decline
+
+        chg = self._chg(adv=1, dec=1, unch=0)
+        chg.iloc[-1, 0] = np.nan  # halted on the last day
+        ad = advance_decline(chg)
+        assert (ad["advancers"], ad["decliners"]) == (0, 1)
+
+    def test_zones(self):
+        from kr_market.analysis import adr_zone
+
+        assert adr_zone(130) == "overheated"
+        assert adr_zone(100) == "neutral"
+        assert adr_zone(70) == "oversold"
+        assert adr_zone(None) is None
+
+    def test_short_history_returns_none_adr(self):
+        from kr_market.analysis import advance_decline
+
+        ad = advance_decline(self._chg(n=10))
+        assert ad["adr_20"] is None
+        assert ad["advancers"] == 3
+
+    def test_render_ad_table(self):
+        from kr_market.analysis import advance_decline
+
+        payload = TestRender()._payload()
+        payload["advance_decline"] = {"KOSPI": advance_decline(self._chg()), "KOSDAQ": advance_decline(self._chg())}
+        md = render_markdown(payload, lang="ko")
+        assert "상승·하락 종목 수와 20일 ADR" in md
+        assert "| KOSPI | 3 | 2 | 1 | 150.0 |" in md
+        assert "과열" in md
+
+
+class TestPykrxImportFailure(unittest.TestCase):
+    def test_network_error_at_import_disables_pykrx(self):
+        def boom():
+            raise TimeoutError("KRX login timed out")
+
+        with mock.patch.object(pykrx_flows, "_import_stock", boom):
+            assert pykrx_flows._pykrx_fetch() is None
+
+
+# ---------------------------------------------------------------------------
+# KRX data system: foreign KOSPI200 futures + program (non-arbitrage) flows
+# ---------------------------------------------------------------------------
+
+from kr_market import krx_mdc  # noqa: E402
+
+
+def _fut_rows(kind: str, days: list[str]) -> list[dict]:
+    """MDCSTAT13102 daily rows, newest first; foreign (A12) = +100 contracts / +10억원 per day."""
+    out = []
+    for i, d in enumerate(reversed(days)):
+        f = 100 if kind == "QTY" else 1_000_000_000
+        out.append({"TRD_DD": d.replace("-", "/"), "A07": f"{-f:,}", "A08": "0", "A09": "0",
+                    "A12": f"{f:,}", "AMT_OR_QTY": "0"})
+    return out
+
+
+def _prog_rows(nonarb_eok: float) -> list[dict]:
+    v = int(nonarb_eok * 1e8)
+    return [
+        {"ITM_TP_NM": "차익", "NETBID_TRDVAL": "-1,000,000,000"},
+        {"ITM_TP_NM": "비차익", "NETBID_TRDVAL": f"{v:,}"},
+        {"ITM_TP_NM": "전체", "NETBID_TRDVAL": f"{v - 1_000_000_000:,}"},
+    ]
+
+
+class TestKrxMdc(unittest.TestCase):
+    days = [d.date().isoformat() for d in pd.bdate_range(end="2026-12-02", periods=25)]
+
+    def test_futures_frame_parses_units_and_order(self):
+        df = krx_mdc.futures_frame(_fut_rows("QTY", self.days), _fut_rows("AMT", self.days))
+        assert df.index.is_monotonic_increasing
+        assert df.index[-1] == pd.Timestamp("2026-12-02")
+        assert df["foreign_qty"].iloc[-1] == 100
+        assert df["foreign_amt"].iloc[-1] == 10.0  # 억원
+
+    def test_futures_summary(self):
+        df = krx_mdc.futures_frame(_fut_rows("QTY", self.days), _fut_rows("AMT", self.days))
+        s = krx_mdc.futures_summary(df)
+        assert s["as_of"] == "2026-12-02"
+        assert s["qty"] == {"today": 100.0, "sum_5d": 500.0, "sum_20d": 2000.0, "streak": 25}
+        assert s["amt"]["sum_5d"] == 50.0
+
+    def test_fetch_futures_requests_regular_session_range(self):
+        calls = []
+
+        def post(params):
+            calls.append(params)
+            return {"output": _fut_rows(params["prtType"], self.days)}
+
+        df = krx_mdc.fetch_futures(post, date(2026, 12, 2))
+        assert {c["prtType"] for c in calls} == {"QTY", "AMT"}
+        assert all(c["isuCd"] == krx_mdc.KOSPI200_FUTURES for c in calls)
+        assert all(c["aggBasTpCd"] == "0" and c["endDd"] == "20261202" for c in calls)
+        assert len(df) == 25
+
+    def test_program_cache_skips_cached_days_but_not_today(self):
+        calls = []
+
+        def post(params):
+            calls.append((params["mktId"], params["strtDd"]))
+            return {"output": _prog_rows(100.0)}
+
+        with tempfile.TemporaryDirectory() as d:
+            days = [date(2026, 12, 1), date(2026, 12, 2)]
+            krx_mdc.fetch_program(post, "STK", days, cache_dir=Path(d), today=date(2026, 12, 2))
+            assert len(calls) == 2
+            df = krx_mdc.fetch_program(post, "STK", days, cache_dir=Path(d), today=date(2026, 12, 2))
+            assert len(calls) == 3  # only 12-02 (today, not final) is fetched again
+        assert df["nonarb"].iloc[-1] == 100.0
+        assert df["arb"].iloc[-1] == -10.0
+
+    def test_program_empty_day_skipped(self):
+        with tempfile.TemporaryDirectory() as d:
+            df = krx_mdc.fetch_program(lambda p: {"output": []}, "KSQ", [date(2026, 11, 29)],
+                                       cache_dir=Path(d), today=date(2026, 12, 2))
+        assert df.empty
+
+    def test_program_summary(self):
+        idx = pd.bdate_range(end="2026-12-02", periods=25)
+        df = pd.DataFrame({"nonarb": [-50.0] * 20 + [100.0] * 5, "arb": 0.0, "total": 0.0}, index=idx)
+        s = krx_mdc.program_summary(df)
+        assert s["nonarb"] == {"today": 100.0, "sum_5d": 500.0, "sum_20d": -250.0, "streak": 5}
+
+    def test_generator_derivatives_synced_and_safe(self):
+        import generate_kr_dashboard as gen
+
+        def post(params):
+            if params["bld"].endswith("13102"):
+                return {"output": _fut_rows(params["prtType"], self.days)}
+            return {"output": _prog_rows(10.0)}
+
+        with tempfile.TemporaryDirectory() as d:
+            out = gen.load_derivative_flows(post, as_of=date(2026, 12, 1), cache_dir=Path(d))
+            assert out["futures"]["as_of"] == "2026-12-01"
+            assert set(out["program"]) == {"KOSPI", "KOSDAQ"}
+            assert out["program"]["KOSPI"]["as_of"] == "2026-12-01"
+
+            def boom(params):
+                raise krx_mdc.MdcError("down")
+
+        with tempfile.TemporaryDirectory() as d2:  # fresh cache: nothing to fall back on
+            assert gen.load_derivative_flows(boom, as_of=date(2026, 12, 1), cache_dir=Path(d2)) == {}
+
+    def test_render_derivative_tables(self):
+        df = krx_mdc.futures_frame(_fut_rows("QTY", self.days), _fut_rows("AMT", self.days))
+        idx = pd.bdate_range(end="2026-12-02", periods=25)
+        prog = pd.DataFrame({"nonarb": 100.0, "arb": -10.0, "total": 90.0}, index=idx)
+        payload = TestRender()._payload()
+        payload["derivatives"] = {
+            "futures": krx_mdc.futures_summary(df),
+            "program": {"KOSPI": krx_mdc.program_summary(prog), "KOSDAQ": krx_mdc.program_summary(prog)},
+        }
+        md = render_markdown(payload, lang="ko")
+        assert "외국인 KOSPI200 선물 순매수 (정규장)" in md
+        assert "| 계약 | +100 | +500 | +2,000 | 25일 순매수 |" in md
+        assert "프로그램 비차익 순매수 (억원)" in md
+        assert "| KOSPI | +100 | +500 | +2,000 | 25일 순매수 | -10 |" in md
