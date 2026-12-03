@@ -61,12 +61,20 @@ def has_credentials() -> bool:
     return bool(os.environ.get("KRX_ID") and os.environ.get("KRX_PW"))
 
 
+def _import_stock():
+    # pykrx logs in at import and prints the status (including the login ID); keep it quiet.
+    with contextlib.redirect_stdout(io.StringIO()):
+        from pykrx import stock
+    return stock
+
+
 def _pykrx_fetch() -> Fetch | None:
     try:
-        # pykrx prints login status (including the login ID) to stdout; keep it quiet.
-        with contextlib.redirect_stdout(io.StringIO()):
-            from pykrx import stock
+        stock = _import_stock()
     except ImportError:
+        return None
+    except Exception as exc:  # login at import can time out or fail on the network
+        logger.warning("pykrx unavailable (KRX login/network: %s)", type(exc).__name__)
         return None
 
     def fetch(start: str, end: str, market: str) -> pd.DataFrame:
@@ -109,3 +117,47 @@ def market_flows(market: str, end: date | None = None, fetch: Fetch | None = Non
     if "날짜" not in raw.columns:
         raw = raw.rename(columns={raw.columns[0]: "날짜"})
     return normalize_flows(raw, unit="won")
+
+
+MDC_URL = "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+MDC_MIN_INTERVAL = 0.3  # seconds between data-system requests
+
+
+def mdc_poster(timeout: float = 30.0):
+    """Return post(params) -> JSON for the KRX data system, using pykrx's login session.
+
+    Raises PykrxLoginError when pykrx has no logged-in session (no new login attempt).
+    """
+    import time
+
+    import requests
+
+    from kr_market.krx_mdc import MdcError
+
+    if _pykrx_fetch() is None:
+        raise PykrxError("pykrx is not available")
+    from pykrx.website.comm import auth
+
+    ks = getattr(auth, "_auth_session", None)
+    if ks is None:
+        raise PykrxLoginError("KRX login failed; data-system statistics skipped")
+    headers = ks.get_headers()
+    headers.update({
+        "Referer": "https://data.krx.co.kr/contents/MDC/MDI/mdiLoader/index.cmd",
+        "X-Requested-With": "XMLHttpRequest",
+    })
+    last = [0.0]
+
+    def post(params: dict[str, str]) -> dict:
+        wait = last[0] + MDC_MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        last[0] = time.monotonic()
+        try:
+            r = ks.session.post(MDC_URL, data=params, headers=headers, timeout=timeout)
+            r.raise_for_status()
+            return r.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise MdcError(f"KRX data system request failed: {type(exc).__name__}") from exc
+
+    return post

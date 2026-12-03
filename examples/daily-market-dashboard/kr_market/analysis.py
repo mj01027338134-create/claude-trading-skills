@@ -309,3 +309,47 @@ def size_tiers(closes: pd.DataFrame, mktcap: pd.Series) -> list[dict[str, Any]]:
             "pct_above_ma50": round(float(above), 1),
         })
     return rows
+
+
+# ---------------------------------------------------------------------------
+# Advance/decline and ADR (등락비율)
+# ---------------------------------------------------------------------------
+
+ADR_WINDOW = 20
+ADR_OVERHEATED = 120.0  # common Korean-market reading: >= 120 overheated
+ADR_OVERSOLD = 75.0  # <= 75 oversold / near a bottom
+
+
+def adr_zone(adr: float | None) -> str | None:
+    if adr is None:
+        return None
+    if adr >= ADR_OVERHEATED:
+        return "overheated"
+    if adr <= ADR_OVERSOLD:
+        return "oversold"
+    return "neutral"
+
+
+def advance_decline(chg: pd.DataFrame, window: int = ADR_WINDOW) -> dict[str, Any]:
+    """Daily advancers/decliners and the ``window``-day ADR from price changes.
+
+    ``chg`` is date x code of the change vs the previous close (KRX
+    CMPPREVDD_PRC); NaN means the name did not trade that day. ADR is the
+    window's total advancers divided by total decliners, x100.
+    """
+    up = (chg > 0).sum(axis=1)
+    down = (chg < 0).sum(axis=1)
+    flat = (chg == 0).sum(axis=1)
+    adv_n = int(up.iloc[-window:].sum()) if len(chg) >= window else None
+    dec_n = int(down.iloc[-window:].sum()) if len(chg) >= window else None
+    adr = round(adv_n / dec_n * 100.0, 1) if adv_n is not None and dec_n else None
+    return {
+        "as_of": pd.Timestamp(chg.index[-1]).date().isoformat(),
+        "advancers": int(up.iloc[-1]),
+        "decliners": int(down.iloc[-1]),
+        "unchanged": int(flat.iloc[-1]),
+        "adv_20": adv_n,
+        "dec_20": dec_n,
+        "adr_20": adr,
+        "zone": adr_zone(adr),
+    }

@@ -66,6 +66,24 @@ _L: dict[str, dict[str, str]] = {
         ),
         "tiers": "시가총액 규모별 (중앙값)",
         "col_tier": "구분",
+        "deriv_title": "선물·프로그램 수급",
+        "fut_title": "외국인 KOSPI200 선물 순매수 (정규장)",
+        "col_unit": "단위",
+        "contracts": "계약",
+        "amount_eok": "금액(억원)",
+        "prog_title": "프로그램 비차익 순매수 (억원)",
+        "col_arb_today": "차익 당일",
+        "deriv_note": "출처: KRX 정보데이터시스템 · 기준일 {d} · 선물은 주간 정규장 기준(야간 제외), 프로그램은 KOSPI=유가증권·KOSDAQ=코스닥 시장.",
+        "ad_title": "상승·하락 종목 수와 20일 ADR (보통주 기준)",
+        "col_market": "시장",
+        "col_adv": "상승",
+        "col_dec": "하락",
+        "col_unch": "보합",
+        "col_adr": "ADR(20일)",
+        "col_adr_zone": "판정",
+        "overheated": "🔴 과열 (≥120)",
+        "oversold": "🟢 침체 (≤75)",
+        "ad_note": "ADR = 최근 20거래일 상승 종목 수 합 ÷ 하락 종목 수 합 × 100.",
         "large": "대형주 (상위 100)",
         "mid": "중형주 (101~300위)",
         "small": "소형주 (300위 밖)",
@@ -172,6 +190,24 @@ _L: dict[str, dict[str, str]] = {
         ),
         "tiers": "By Market-Cap Tier (median)",
         "col_tier": "Tier",
+        "deriv_title": "Futures and Program Flows",
+        "fut_title": "Foreign KOSPI200 futures net buying (regular session)",
+        "col_unit": "Unit",
+        "contracts": "Contracts",
+        "amount_eok": "KRW 100M",
+        "prog_title": "Program non-arbitrage net buying (KRW 100M)",
+        "col_arb_today": "Arbitrage today",
+        "deriv_note": "Source: KRX data system · as of {d} · futures: regular day session (night excluded).",
+        "ad_title": "Advancers / Decliners and 20-day ADR (common stocks)",
+        "col_market": "Market",
+        "col_adv": "Up",
+        "col_dec": "Down",
+        "col_unch": "Flat",
+        "col_adr": "ADR (20D)",
+        "col_adr_zone": "Reading",
+        "overheated": "🔴 Overheated (≥120)",
+        "oversold": "🟢 Oversold (≤75)",
+        "ad_note": "ADR = 20-session sum of advancers ÷ sum of decliners × 100.",
         "large": "Large (top 100)",
         "mid": "Mid (101-300)",
         "small": "Small (rest)",
@@ -223,6 +259,14 @@ _L: dict[str, dict[str, str]] = {
 
 def _l(lang: str, key: str) -> str:
     return _L.get(lang, _L["ko"]).get(key, key)
+
+
+def _streak_text(L, st: int) -> str:
+    if st > 0:
+        return L("buy_days").format(n=st)
+    if st < 0:
+        return L("sell_days").format(n=-st)
+    return "–"
 
 
 def _fmt(v: Any, digits: int = 2, signed: bool = False, suffix: str = "") -> str:
@@ -415,6 +459,47 @@ def render_markdown(p: dict[str, Any], lang: str = "ko") -> str:
     else:
         out += [f"*{L('no_flows')}*", ""]
 
+    # --- Futures + program flows ---
+    der = p.get("derivatives") or {}
+    if der:
+        out += [f"## {L('deriv_title')}", ""]
+        fut = der.get("futures")
+        if fut:
+            out += [
+                f"**{L('fut_title')}**",
+                "",
+                f"| {L('col_unit')} | {L('col_today')} | {L('col_5d')} | {L('col_20d')} | {L('col_streak')} |",
+                "|---|--:|--:|--:|---|",
+            ]
+            for key, label in (("qty", L("contracts")), ("amt", L("amount_eok"))):
+                v = fut[key]
+                out.append(
+                    f"| {label} | {_fmt(v['today'], 0, True)} | {_fmt(v['sum_5d'], 0, True)} "
+                    f"| {_fmt(v['sum_20d'], 0, True)} | {_streak_text(L, v['streak'])} |"
+                )
+            out.append("")
+        prog = der.get("program") or {}
+        if prog:
+            out += [
+                f"**{L('prog_title')}**",
+                "",
+                f"| {L('col_market')} | {L('col_today')} | {L('col_5d')} | {L('col_20d')} "
+                f"| {L('col_streak')} | {L('col_arb_today')} |",
+                "|---|--:|--:|--:|---|--:|",
+            ]
+            for market, v in prog.items():
+                n = v["nonarb"]
+                out.append(
+                    f"| {market} | {_fmt(n['today'], 0, True)} | {_fmt(n['sum_5d'], 0, True)} "
+                    f"| {_fmt(n['sum_20d'], 0, True)} | {_streak_text(L, n['streak'])} "
+                    f"| {_fmt(v['arb_today'], 0, True)} |"
+                )
+            out.append("")
+        d = (fut or {}).get("as_of") or next(iter(prog.values()), {}).get("as_of", "")
+        out += [f"<sub>{L('deriv_note').format(d=d)}</sub>", ""]
+        if d and d != p["as_of"]:
+            out += [L("flows_stale").format(d=p["as_of"]), ""]
+
     # --- Breadth ---
     if br:
         out += [
@@ -428,6 +513,24 @@ def render_markdown(p: dict[str, Any], lang: str = "ko") -> str:
             f"- **{L('hilo')}**: {br['new_highs']} / {br['new_lows']}",
             "",
         ]
+
+    # --- Advance/decline + ADR ---
+    ad = p.get("advance_decline") or {}
+    if ad:
+        out += [
+            f"## {L('ad_title')}",
+            "",
+            f"| {L('col_market')} | {L('col_adv')} | {L('col_dec')} | {L('col_unch')} "
+            f"| {L('col_adr')} | {L('col_adr_zone')} |",
+            "|---|--:|--:|--:|--:|---|",
+        ]
+        for market, a in ad.items():
+            zone = L(a["zone"]) if a.get("zone") in ("overheated", "oversold") else ("–" if a.get("zone") is None else L("neutral"))
+            out.append(
+                f"| {market} | {a['advancers']} | {a['decliners']} | {a['unchanged']} "
+                f"| {_fmt(a['adr_20'], 1)} | {zone} |"
+            )
+        out += ["", f"<sub>{L('ad_note')}</sub>", ""]
 
     # --- Market-cap tiers ---
     tiers = p.get("tiers") or []
