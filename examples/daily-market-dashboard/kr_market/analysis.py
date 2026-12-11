@@ -182,6 +182,10 @@ def sector_strength(closes: pd.DataFrame, sectors: dict[str, str]) -> list[dict[
 
 
 MIN_DAILY_VOL = 0.004  # 10-day stdev of daily returns below 0.4% = pinned price
+# Average (High - Low) / Close over the last 15 sessions below 0.8% = pinned price.
+# Catches event-pinned names (tender offer / merger) whose closes still drift a little.
+MIN_INTRADAY_RANGE = 0.008
+INTRADAY_WINDOW = 15
 
 
 def _vcp_one(df: pd.DataFrame) -> dict[str, Any] | None:
@@ -222,6 +226,9 @@ def _vcp_one(df: pd.DataFrame) -> dict[str, Any] | None:
         return None
     # A price pinned flat (tender offer / merger arbitrage) is not a VCP base.
     if vol_recent < MIN_DAILY_VOL:
+        return None
+    intraday = float(((high - low) / close).iloc[-INTRADAY_WINDOW:].mean())
+    if intraday < MIN_INTRADAY_RANGE:
         return None
 
     # 0-100 score: tightness, base depth, pivot proximity, volume dry-up, 52w-high proximity

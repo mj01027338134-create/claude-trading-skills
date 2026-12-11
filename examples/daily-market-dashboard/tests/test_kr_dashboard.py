@@ -863,3 +863,29 @@ class TestKrxMdc(unittest.TestCase):
         assert "| 계약 | +100 | +500 | +2,000 | 25일 순매수 |" in md
         assert "프로그램 비차익 순매수 (억원)" in md
         assert "| KOSPI | +100 | +500 | +2,000 | 25일 순매수 | -10 |" in md
+
+
+class TestVcpPinnedIntraday(unittest.TestCase):
+    """A stock pinned near an event price (tender offer / merger) after a gap."""
+
+    def _pinned(self) -> pd.DataFrame:
+        df = _vcp_like_ohlcv()
+        rng = np.random.default_rng(1)
+        close = 99 * (1 + rng.normal(0, 0.006, 20))  # closes still drift ~0.6%/day
+        df.iloc[-20:, df.columns.get_loc("Close")] = close
+        df.iloc[-20:, df.columns.get_loc("Open")] = close
+        df.iloc[-20:, df.columns.get_loc("High")] = close * 1.0015  # but intraday range ~0.3%
+        df.iloc[-20:, df.columns.get_loc("Low")] = close * 0.9985
+        return df
+
+    def test_close_volatility_alone_does_not_catch_it(self):
+        from kr_market.analysis import MIN_DAILY_VOL
+
+        rets = self._pinned()["Close"].pct_change().iloc[-10:]
+        assert rets.std() >= MIN_DAILY_VOL
+
+    def test_tiny_intraday_range_excluded(self):
+        res = vcp_candidates({"PINNED": self._pinned(), "GOOD": _vcp_like_ohlcv()})
+        tickers = [r["ticker"] for r in res]
+        assert "PINNED" not in tickers
+        assert "GOOD" in tickers
